@@ -1,6 +1,8 @@
 use financas_rust::financas::{
-    adicionar_transacao, aportar_meta, carregar, criar_meta, formatar, listar_transacoes,
-    parse_valor, percentual_meta, remover_transacao, resumir, salvar, Estado, FiltroTransacoes,
+    adicionar_transacao, aportar_meta, carregar, criar_meta, exportar_csv,
+    exportar_csv_para_arquivo, formatar, importar_csv, importar_csv_de_arquivo,
+    listar_transacoes, parse_valor, percentual_meta, remover_transacao, resumir, salvar,
+    Estado, FiltroTransacoes, CATEGORIA_PADRAO_CSV, CSV_CABECALHO,
 };
 
 #[test]
@@ -113,4 +115,122 @@ fn persistencia_em_temp() {
     let _ = std::fs::remove_file(&caminho_str);
     // Arquivo inexistente vira estado vazio, sem panic.
     assert_eq!(carregar(&caminho_str), Estado::default());
+}
+
+#[test]
+fn csv_exportar_vazio_so_cabecalho() {
+    let e = Estado::default();
+    assert_eq!(CSV_CABECALHO, "data,descricao,tipo,categoria,valorCentavos");
+    assert_eq!(exportar_csv(&e), format!("{}\n", CSV_CABECALHO));
+}
+
+#[test]
+fn csv_roundtrip_escapa_virgula_aspas_e_quebra_de_linha() {
+    let mut e = Estado::default();
+    adicionar_transacao(
+        &mut e,
+        "Mercado, bairro \"centro\"\nsegunda linha",
+        "saida",
+        4990,
+        "comida, casa",
+        "2026-01-06",
+    )
+    .unwrap();
+    let csv = exportar_csv(&e);
+    // Campo com virgula/aspas/quebra de linha vai entre aspas, com as
+    // aspas internas dobradas, para sobreviver ao round-trip.
+    assert!(
+        csv.contains("\"Mercado, bairro \"\"centro\"\"\nsegunda linha\""),
+        "csv inesperado: {}",
+        csv
+    );
+    assert!(csv.contains("\"comida, casa\""));
+    assert_eq!(csv.lines().next(), Some(CSV_CABECALHO));
+
+    let mut importado = Estado::default();
+    assert_eq!(importar_csv(&mut importado, &csv), Ok(1));
+    assert_eq!(importado.transacoes.len(), 1);
+    assert_eq!(
+        importado.transacoes[0].descricao,
+        "Mercado, bairro \"centro\"\nsegunda linha"
+    );
+    assert_eq!(importado.transacoes[0].categoria, "comida, casa");
+    assert_eq!(importado.transacoes[0].valor_centavos, 4990);
+    assert_eq!(importado.transacoes[0].id, 1);
+}
+
+#[test]
+fn csv_importar_com_e_sem_cabecalho() {
+    let linhas = "2026-01-06,Mercado,saida,comida,4990\r\n2026-01-07,Salario,entrada,,100000\n";
+    for conteudo in [format!("{}\n{}", CSV_CABECALHO, linhas), linhas.to_string()] {
+        let mut e = Estado::default();
+        adicionar_transacao(&mut e, "Existente", "entrada", 100, "x", "2026-01-01").unwrap();
+        assert_eq!(importar_csv(&mut e, &conteudo), Ok(2));
+        assert_eq!(e.transacoes.len(), 3);
+        // IDs continuam a sequencia existente, sem reutilizar o 1.
+        assert_eq!(e.transacoes[1].id, 2);
+        assert_eq!(e.transacoes[2].id, 3);
+        assert_eq!(e.transacoes[1].valor_centavos, 4990);
+        assert_eq!(e.transacoes[2].valor_centavos, 100000);
+        // Categoria vazia na importacao vira o default "geral".
+        assert_eq!(e.transacoes[2].categoria, CATEGORIA_PADRAO_CSV);
+    }
+    // So cabecalho (ou conteudo vazio) importa zero, sem erro.
+    let mut e = Estado::default();
+    assert_eq!(importar_csv(&mut e, &format!("{}\n", CSV_CABECALHO)), Ok(0));
+    assert_eq!(importar_csv(&mut e, ""), Ok(0));
+}
+
+#[test]
+fn csv_importar_tudo_ou_nada_em_linha_invalida() {
+    let mut e = Estado::default();
+    adicionar_transacao(&mut e, "Existente", "entrada", 100, "x", "2026-01-01").unwrap();
+    let antes = e.clone();
+    // Linha 3 tem data invalida: a linha 2 valida nao pode ser persistida.
+    let conteudo = format!(
+        "{}\n2026-01-06,Mercado,saida,comida,4990\n2026-02-30,Data invalida,saida,comida,100\n",
+        CSV_CABECALHO
+    );
+    let erro = importar_csv(&mut e, &conteudo).unwrap_err();
+    assert!(erro.contains("linha 3"), "erro inesperado: {}", erro);
+    assert_eq!(e, antes);
+
+    // valorCentavos precisa ser inteiro em centavos, nao "49,90".
+    let erro = importar_csv(&mut e, "2026-01-06,Mercado,saida,comida,\"49,90\"\n").unwrap_err();
+    assert!(
+        erro.contains("linha 1") && erro.contains("valorCentavos"),
+        "erro inesperado: {}",
+        erro
+    );
+    assert_eq!(e, antes);
+
+    // Aspas nao fechadas tambem nao persistem nada.
+    let erro = importar_csv(&mut e, "\"abc\n").unwrap_err();
+    assert!(erro.contains("linha 1"), "erro inesperado: {}", erro);
+    assert_eq!(e, antes);
+}
+
+#[test]
+fn csv_exportar_importar_arquivo_temp() {
+    let mut caminho = std::env::temp_dir();
+    caminho.push(format!("financas-rust-test-{}.csv", std::process::id()));
+    let caminho_str = caminho.to_string_lossy().to_string();
+
+    let e = estado_exemplo();
+    assert_eq!(exportar_csv_para_arquivo(&e, &caminho_str), Ok(4));
+    assert_eq!(
+        std::fs::read_to_string(&caminho_str).unwrap(),
+        exportar_csv(&e)
+    );
+
+    let mut importado = Estado::default();
+    assert_eq!(importar_csv_de_arquivo(&mut importado, &caminho_str), Ok(4));
+    assert_eq!(importado.transacoes.len(), 4);
+    assert_eq!(importado.transacoes[0].descricao, "Salario");
+    assert_eq!(importado.transacoes[3].valor_centavos, 9999);
+    // Round-trip pelo arquivo reproduz exatamente o mesmo CSV.
+    assert_eq!(exportar_csv(&importado), exportar_csv(&e));
+
+    let _ = std::fs::remove_file(&caminho_str);
+    assert!(importar_csv_de_arquivo(&mut importado, &caminho_str).is_err());
 }

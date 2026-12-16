@@ -46,6 +46,17 @@ pub struct FiltroTransacoes {
     pub mes: Option<String>,
 }
 
+/// Cabeçalho canônico do CSV (exportação/importação).
+///
+/// Ordem estável das colunas: `data,descricao,tipo,categoria,valorCentavos`.
+/// `valorCentavos` é o valor inteiro em centavos (`Transacao::valor_centavos`),
+/// o que garante round-trip exato, sem arredondamento nem separador decimal.
+/// IDs internos não fazem parte do formato, para o arquivo ser intercambiável.
+pub const CSV_CABECALHO: &str = "data,descricao,tipo,categoria,valorCentavos";
+
+/// Categoria usada na importação CSV quando a coluna `categoria` vem vazia.
+pub const CATEGORIA_PADRAO_CSV: &str = "geral";
+
 fn dias_no_mes(ano: i64, mes: u32) -> u32 {
     match mes {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -348,4 +359,237 @@ pub fn salvar(estado: &Estado, caminho: &str) -> Result<(), String> {
     let conteudo =
         serde_json::to_string_pretty(estado).map_err(|e| format!("erro ao serializar: {}", e))?;
     fs::write(caminho, conteudo).map_err(|e| format!("erro ao salvar '{}': {}", caminho, e))
+}
+
+// ---------------------------------------------------------------------------
+// CSV: exportar / importar
+//
+// Formato estável, sem IDs internos, uma transação por registro:
+//   data,descricao,tipo,categoria,valorCentavos
+// `valorCentavos` é inteiro em centavos (4990 = R$ 49,90), para round-trip
+// exato. A exportação segue a ordem atual de `Estado.transacoes` (ordem de
+// inserção/cadastro, a mesma de `listar` sem filtro) e termina cada linha
+// com '\n'. Estado vazio exporta apenas o cabeçalho.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+struct RegistroCsv {
+    campos: Vec<String>,
+    /// Linha física (1-based) onde o registro começa; um campo entre aspas
+    /// pode ocupar várias linhas físicas.
+    linha: usize,
+}
+
+/// Escapa um campo CSV: envolve em aspas duplas (dobrando aspas internas)
+/// somente quando o campo contém vírgula, aspas, '\n' ou '\r'.
+fn escapar_campo_csv(campo: &str) -> String {
+    if campo.contains(',') || campo.contains('"') || campo.contains('\n') || campo.contains('\r')
+    {
+        format!("\"{}\"", campo.replace('"', "\"\""))
+    } else {
+        campo.to_string()
+    }
+}
+
+/// Serializa o estado para CSV (cabeçalho + uma linha por transação, na
+/// ordem atual das transações). Ver `CSV_CABECALHO` para o formato.
+pub fn exportar_csv(estado: &Estado) -> String {
+    let mut saida = String::new();
+    saida.push_str(CSV_CABECALHO);
+    saida.push('\n');
+    for t in &estado.transacoes {
+        let campos = [
+            escapar_campo_csv(&t.data),
+            escapar_campo_csv(&t.descricao),
+            escapar_campo_csv(&t.tipo),
+            escapar_campo_csv(&t.categoria),
+            t.valor_centavos.to_string(),
+        ];
+        saida.push_str(&campos.join(","));
+        saida.push('\n');
+    }
+    saida
+}
+
+/// Escreve `exportar_csv(estado)` em `caminho` (cria a pasta-pai, como
+/// `salvar`). Retorna quantas transações foram escritas.
+pub fn exportar_csv_para_arquivo(estado: &Estado, caminho: &str) -> Result<usize, String> {
+    if let Some(pai) = Path::new(caminho).parent() {
+        if !pai.as_os_str().is_empty() {
+            fs::create_dir_all(pai)
+                .map_err(|e| format!("erro ao criar pasta '{}': {}", pai.display(), e))?;
+        }
+    }
+    fs::write(caminho, exportar_csv(estado))
+        .map_err(|e| format!("erro ao escrever '{}': {}", caminho, e))?;
+    Ok(estado.transacoes.len())
+}
+
+/// Parser CSV próprio (sem crates novas), suficiente para o formato acima:
+/// campos entre aspas com vírgulas, aspas dobradas (`""` vira `"`) e quebras
+/// de linha dentro de aspas; aceita finais de linha `\n` ou `\r\n` e um BOM
+/// UTF-8 inicial. Não há sintaxe de comentários: linhas em branco são
+/// apenas ignoradas pela importação.
+fn analisar_csv(conteudo: &str) -> Result<Vec<RegistroCsv>, String> {
+    let caracteres: Vec<char> = conteudo.chars().collect();
+    let mut registros: Vec<RegistroCsv> = Vec::new();
+    let mut registro: Vec<String> = Vec::new();
+    let mut campo = String::new();
+    let mut dentro_aspas = false;
+    // Verdadeiro quando o campo atual já começou (caractere comum ou aspa
+    // de abertura): só então uma aspa NÃO abre um campo citado.
+    let mut campo_iniciado = false;
+    let mut linha_atual: usize = 1;
+    let mut linha_inicio: usize = 1;
+    let mut i: usize = 0;
+    if !caracteres.is_empty() && caracteres[0] == '\u{feff}' {
+        i = 1;
+    }
+    while i < caracteres.len() {
+        let c = caracteres[i];
+        if dentro_aspas {
+            if c == '"' {
+                if i + 1 < caracteres.len() && caracteres[i + 1] == '"' {
+                    campo.push('"');
+                    i += 2;
+                } else {
+                    dentro_aspas = false;
+                    i += 1;
+                }
+            } else {
+                if c == '\n' {
+                    linha_atual += 1;
+                }
+                campo.push(c);
+                i += 1;
+            }
+        } else if c == '"' && !campo_iniciado {
+            dentro_aspas = true;
+            campo_iniciado = true;
+            i += 1;
+        } else if c == ',' {
+            registro.push(std::mem::take(&mut campo));
+            campo_iniciado = false;
+            i += 1;
+        } else if c == '\r' || c == '\n' {
+            registro.push(std::mem::take(&mut campo));
+            registros.push(RegistroCsv {
+                campos: std::mem::take(&mut registro),
+                linha: linha_inicio,
+            });
+            campo_iniciado = false;
+            if c == '\r' && i + 1 < caracteres.len() && caracteres[i + 1] == '\n' {
+                i += 1;
+            }
+            linha_atual += 1;
+            linha_inicio = linha_atual;
+            i += 1;
+        } else {
+            campo.push(c);
+            campo_iniciado = true;
+            i += 1;
+        }
+    }
+    if dentro_aspas {
+        return Err(format!(
+            "linha {}: aspas nao fechadas no campo CSV",
+            linha_inicio
+        ));
+    }
+    if campo_iniciado || !registro.is_empty() || !campo.is_empty() {
+        registro.push(campo);
+        registros.push(RegistroCsv {
+            campos: registro,
+            linha: linha_inicio,
+        });
+    }
+    Ok(registros)
+}
+
+/// Reconhece a linha de cabeçalho (primeira linha não vazia). O nome canônico
+/// da última coluna é `valorCentavos`; `valor_centavos` (nome do campo em
+/// `Transacao`) também é aceito na importação, por compatibilidade.
+fn eh_cabecalho_csv(campos: &[String]) -> bool {
+    if campos.len() != 5 {
+        return false;
+    }
+    let normalizados: Vec<String> = campos
+        .iter()
+        .map(|c| c.trim().to_lowercase())
+        .collect();
+    normalizados[0] == "data"
+        && normalizados[1] == "descricao"
+        && normalizados[2] == "tipo"
+        && normalizados[3] == "categoria"
+        && (normalizados[4] == "valorcentavos" || normalizados[4] == "valor_centavos")
+}
+
+/// Importa transações de um conteúdo CSV, tudo-ou-nada.
+///
+/// Aceita arquivo com ou sem cabeçalho (detectado pela primeira linha não
+/// vazia). Cada linha é validada reutilizando `adicionar_transacao` (data
+/// `AAAA-MM-DD` válida, tipo `entrada`/`saida`, descrição não vazia,
+/// valor > 0), com duas regras próprias do formato: `valorCentavos` precisa
+/// ser um inteiro em centavos (ex.: `4990`, nunca `49,90`) e `categoria`
+/// vazia vira `CATEGORIA_PADRAO_CSV` (`"geral"`). Os IDs continuam a
+/// sequência existente (`max + 1`, como em `adicionar_transacao`).
+///
+/// Se qualquer linha falhar, retorna `Err("linha N: ...")`, não altera
+/// `estado` (a importação é feita numa cópia temporária) e nada é
+/// persistido pelo chamador. Se tudo passar, retorna quantas foram
+/// importadas (0 para conteúdo vazio ou só cabeçalho).
+pub fn importar_csv(estado: &mut Estado, conteudo: &str) -> Result<usize, String> {
+    let registros = analisar_csv(conteudo)?;
+    let mut temporario = estado.clone();
+    let mut importadas: usize = 0;
+    let mut primeiro_registro = true;
+    for registro in &registros {
+        if registro.campos.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        if primeiro_registro {
+            primeiro_registro = false;
+            if eh_cabecalho_csv(&registro.campos) {
+                continue;
+            }
+        }
+        if registro.campos.len() != 5 {
+            return Err(format!(
+                "linha {}: esperado 5 colunas (data,descricao,tipo,categoria,valorCentavos), encontrado {}",
+                registro.linha,
+                registro.campos.len()
+            ));
+        }
+        let data = registro.campos[0].trim();
+        let descricao = registro.campos[1].trim();
+        let tipo = registro.campos[2].trim();
+        let categoria_bruta = registro.campos[3].trim();
+        let categoria = if categoria_bruta.is_empty() {
+            CATEGORIA_PADRAO_CSV
+        } else {
+            categoria_bruta
+        };
+        let valor_texto = registro.campos[4].trim();
+        let valor_centavos: i64 = match valor_texto.parse() {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(format!(
+                    "linha {}: valorCentavos invalido: '{}' (inteiro em centavos, ex. 4990)",
+                    registro.linha, valor_texto
+                ))
+            }
+        };
+        adicionar_transacao(&mut temporario, descricao, tipo, valor_centavos, categoria, data)
+            .map_err(|e| format!("linha {}: {}", registro.linha, e))?;
+        importadas += 1;
+    }
+    *estado = temporario;
+    Ok(importadas)
+}
+
+/// Lê `caminho` e importa o conteúdo com `importar_csv` (tudo-ou-nada).
+pub fn importar_csv_de_arquivo(estado: &mut Estado, caminho: &str) -> Result<usize, String> {
+    let conteudo =
+        fs::read_to_string(caminho).map_err(|e| format!("erro ao ler '{}': {}", caminho, e))?;
+    importar_csv(estado, &conteudo)
 }

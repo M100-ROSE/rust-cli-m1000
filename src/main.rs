@@ -1,7 +1,7 @@
 use financas_rust::financas::{
-    adicionar_transacao, aportar_meta, carregar, criar_meta, formatar, listar_transacoes,
-    mes_valido, parse_valor, percentual_meta, remover_transacao, resumir, salvar, Estado,
-    FiltroTransacoes,
+    adicionar_transacao, aportar_meta, carregar, criar_meta, exportar_csv_para_arquivo, formatar,
+    importar_csv_de_arquivo, listar_transacoes, mes_valido, parse_valor, percentual_meta,
+    remover_transacao, resumir, salvar, Estado, FiltroTransacoes,
 };
 use std::env;
 use std::process;
@@ -21,6 +21,8 @@ fn ajuda() {
     println!("  financas listar [--tipo entrada|saida] [--categoria NOME] [--mes AAAA-MM]");
     println!("  financas resumo <AAAA-MM>");
     println!("  financas remover <id>");
+    println!("  financas exportar <arquivo.csv>");
+    println!("  financas importar <arquivo.csv>");
     println!("  financas meta criar <nome> <valor_objetivo> [prazo AAAA-MM]");
     println!("  financas meta aportar <id> <valor>");
     println!("  financas meta listar");
@@ -170,6 +172,29 @@ fn main() {
                 println!("Transacao #{} removida.", id);
             } else {
                 sair_com_erro(&format!("transacao nao encontrada: {}", id));
+            }
+        }
+        "exportar" => {
+            if args.len() < 3 {
+                sair_com_erro("uso: exportar <arquivo.csv>");
+            }
+            match exportar_csv_para_arquivo(&estado, &args[2]) {
+                Ok(n) => println!("{} transacao(oes) exportada(s) para '{}'.", n, args[2]),
+                Err(e) => sair_com_erro(&e),
+            }
+        }
+        "importar" => {
+            if args.len() < 3 {
+                sair_com_erro("uso: importar <arquivo.csv>");
+            }
+            // Tudo-ou-nada: importar_csv_de_arquivo so altera o estado em
+            // memoria se todas as linhas passarem; em erro, nada e salvo.
+            match importar_csv_de_arquivo(&mut estado, &args[2]) {
+                Ok(n) => {
+                    salvar_ou_sair(&estado, &caminho);
+                    println!("{} transacao(oes) importada(s) de '{}'.", n, args[2]);
+                }
+                Err(e) => sair_com_erro(&e),
             }
         }
         "meta" => {
