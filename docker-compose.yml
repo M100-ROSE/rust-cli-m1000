@@ -1,0 +1,12 @@
+services:
+  cli:
+    build: .
+    container_name: rust-cli-m1000
+    environment:
+      DADOS_CAMINHO: /dados/financas.json
+    volumes:
+      - dados-rust:/dados
+    command: ["ajuda"]
+
+volumes:
+  dados-rust:

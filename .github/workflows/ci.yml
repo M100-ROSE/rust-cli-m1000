@@ -1,0 +1,24 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (roda testes no build)
+        run: docker build -t rust-cli-m1000 .
+      - name: Smoke test (comandos CLI, sem HTTP)
+        run: |
+          docker run --rm -v rust-ci-dados:/dados rust-cli-m1000 ajuda
+          docker run --rm -v rust-ci-dados:/dados rust-cli-m1000 adicionar entrada 1000,00 salario 2026-01-05 Salario
+          docker run --rm -v rust-ci-dados:/dados rust-cli-m1000 adicionar saida 49,90 comida 2026-01-06 Mercado
+          docker run --rm -v rust-ci-dados:/dados rust-cli-m1000 listar
+          docker run --rm -v rust-ci-dados:/dados rust-cli-m1000 resumo 2026-01
+          docker run --rm -v rust-ci-dados:/dados rust-cli-m1000 meta criar Reserva 500,00 2026-12
+          docker run --rm -v rust-ci-dados:/dados rust-cli-m1000 meta aportar 1 100,00
+          docker run --rm -v rust-ci-dados:/dados rust-cli-m1000 meta listar
+      - name: Cleanup
+        if: always()
+        run: docker volume rm rust-ci-dados || true
